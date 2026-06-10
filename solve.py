@@ -1,11 +1,19 @@
 """ABO3 crystal-system classifier from Materials Project and Shannon radii.
 
 Inputs:
-- /environment/data/shannon-radii.json
--/environment/data/ABO3_materials_project.csv
+- DATA_DIR/shannon-radii.json
+- DATA_DIR/ABO3_materials_project-90perc.csv
+- DATA_DIR/tolerance factor & coordination.pdf
+read the pdf, 
+1. extract coordination numbers for A, B, O sites, then extract
+the shannon radii accordingly form the shannon radii file, 
+2. if A radii is only 90% filled, use 8, and 6 as the alternative coordination for A, and then fill the 
+radii accordingly
+3. use formula from paper calculate the tolerance factor. 
 
 Output:
-- /environment/output/result.json
+- OUTPUT_DIR/result.json
+- OUTPUT_DIR/prediction.csv
 """
 from __future__ import annotations
 
@@ -25,11 +33,19 @@ from sklearn.model_selection import RandomizedSearchCV, train_test_split
 from sklearn.preprocessing import LabelEncoder
 
 SEED = 42
-BASE_DIR = Path.cwd()
-DATA_DIR = BASE_DIR / "environment" / "data"
-MATERIALS_CSV_PATH = DATA_DIR / "ABO3_materials_project.csv"
+WORKSPACE_DIR = Path(os.environ.get("WORKSPACE_DIR", Path.cwd())).resolve()
+DATA_DIR = Path(os.environ.get("DATA_DIR", WORKSPACE_DIR / "environment" / "data")).resolve()
+OUTPUT_DIR = Path(
+    os.environ.get("OUTPUT_DIR", WORKSPACE_DIR / "environment" / "output")
+).resolve()
+MATERIALS_CSV_PATH = DATA_DIR / "ABO3_materials_project-90perc.csv"
 SHANNON_RADII_PATH = DATA_DIR / "shannon-radii.json"
-OUTPUT_PATH = BASE_DIR / "environment" / "output" / "result.json"
+TOLERANCE_PDF_PATH = DATA_DIR / "tolerance factor & coordination.pdf"
+FEATURES_CSV_PATH = DATA_DIR / "features.csv"
+OUTPUT_PATH = Path(os.environ.get("OUTPUT_PATH", OUTPUT_DIR / "result.json")).resolve()
+PREDICTION_OUTPUT_PATH = Path(
+    os.environ.get("PREDICTION_OUTPUT_PATH", OUTPUT_DIR / "prediction.csv")
+).resolve()
 
 FEATURES = [
     "formation_energy_per_atom_eV",
@@ -94,14 +110,13 @@ def parse_species_string(species: Any) -> tuple[str | None, int | None]:
     return element, charge
 
 def load_abo3_materials() -> pd.DataFrame:
-    """Load a cached Materials Project CSV if available; otherwise fetch it."""
+    """Load the bundled Materials Project CSV."""
     if MATERIALS_CSV_PATH.exists():
         df = pd.read_csv(MATERIALS_CSV_PATH)
         if "possible_species" in df.columns:
             df["possible_species"] = df["possible_species"].apply(_safe_literal_list)
         return df
     else:
-        print(os.getcwd())
         raise FileNotFoundError(
             f"Expected CSV file not found at {MATERIALS_CSV_PATH}. "
             "Please provide the CSV file"
@@ -176,33 +191,89 @@ def add_oxidation_states(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def merge_radii(df: pd.DataFrame, radii_df: pd.DataFrame) -> pd.DataFrame:
-    """Merge Shannon radii onto ABO3 entries."""
+def extract_pdf_insights(pdf_path: Path) -> pd.DataFrame:
+    """Read the PDF and return extracted A, B, and O coordination numbers."""
+    try:
+        import pypdf
+    except ImportError:
+        return pd.DataFrame(columns=["site", "coordination_number"])
+
+    if not pdf_path.exists():
+        return pd.DataFrame(columns=["site", "coordination_number"])
+
+    reader = pypdf.PdfReader(str(pdf_path))
+    text = "\n".join(page.extract_text() or "" for page in reader.pages)
+
+    site_terms = {"A": "A cations", "B": "B cations", "O": "O"}
+    number_words = {
+        "one": 1,
+        "two": 2,
+        "three": 3,
+        "four": 4,
+        "five": 5,
+        "six": 6,
+        "seven": 7,
+        "eight": 8,
+        "nine": 9,
+        "ten": 10,
+        "eleven": 11,
+        "twelve": 12,
+    }
+    _number = r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
+    rows = []
+    for site, term in site_terms.items():
+        direct_re = re.compile(
+            rf"({_number})-\s*coordinate\s+{re.escape(term)}", re.IGNORECASE
+        )
+        matches = direct_re.findall(text)
+        first_match = matches[0].strip().lower() if matches else None
+        coordination_number = (
+            int(first_match)
+            if first_match and first_match.isdigit()
+            else number_words.get(first_match)
+        )
+        rows.append({"site": site, "coordination_number": coordination_number})
+
+    return pd.DataFrame(rows)
+
+def merge_materials_coordination_radii(
+    df: pd.DataFrame, coordination_df: pd.DataFrame, radii_df: pd.DataFrame
+) -> pd.DataFrame:
+    """Merge Materials Project rows with PDF coordination numbers and Shannon radii."""
     df = df.copy()
+    if "A_charge" not in df.columns or "B_charge" not in df.columns:
+        df = add_oxidation_states(df)
 
-    # B-site: use octahedral coordination VI/6.
-    b_radii = radii_df[radii_df["Coordination"] == 6].copy()
-    b_radii = b_radii.rename(
-        columns={
-            "Element": "B",
-            "Charge": "B_charge",
-            "r_crystal": "B_r_crystal",
-            "r_ionic": "B_r_ionic",
-        }
+    coordination_lookup = (
+        coordination_df.assign(
+            coordination_number=pd.to_numeric(
+                coordination_df["coordination_number"], errors="coerce"
+            )
+        )
+        .dropna(subset=["site", "coordination_number"])
+        .drop_duplicates("site")
+        .set_index("site")["coordination_number"]
+        .to_dict()
     )
-    df = df.merge(
-        b_radii[["B", "B_charge", "B_r_crystal", "B_r_ionic"]],
-        on=["B", "B_charge"],
-        how="left",
+    df["A_coordination_selected"] = coordination_lookup.get("A", np.nan)
+    df["B_coordination"] = coordination_lookup.get("B", np.nan)
+
+    radii_lookup = radii_df.copy()
+    radii_lookup["Charge"] = pd.to_numeric(radii_lookup["Charge"], errors="coerce")
+    radii_lookup["Coordination"] = pd.to_numeric(
+        radii_lookup["Coordination"], errors="coerce"
+    )
+    radii_lookup = radii_lookup.dropna(
+        subset=["Element", "Charge", "Coordination", "r_crystal", "r_ionic"]
+    )
+    radii_lookup = (
+        radii_lookup.groupby(["Element", "Charge", "Coordination"], as_index=False)[
+            ["r_crystal", "r_ionic"]
+        ]
+        .mean()
     )
 
-    # A-site: prefer XII, then VIII, then VI coordination.
-    priority = {12: 1, 8: 2, 6: 3}
-    a_radii = radii_df.copy()
-    a_radii["priority_rank"] = a_radii["Coordination"].map(priority).fillna(999)
-    a_radii = a_radii.sort_values(["Element", "Charge", "priority_rank"])
-    a_radii = a_radii.drop_duplicates(["Element", "Charge"], keep="first")
-    a_radii = a_radii.rename(
+    a_radii = radii_lookup.rename(
         columns={
             "Element": "A",
             "Charge": "A_charge",
@@ -221,12 +292,77 @@ def merge_radii(df: pd.DataFrame, radii_df: pd.DataFrame) -> pd.DataFrame:
                 "A_r_ionic",
             ]
         ],
-        on=["A", "A_charge"],
+        on=["A", "A_charge", "A_coordination_selected"],
         how="left",
     )
 
-    return df.dropna().copy()
+    b_radii = radii_lookup.rename(
+        columns={
+            "Element": "B",
+            "Charge": "B_charge",
+            "Coordination": "B_coordination",
+            "r_crystal": "B_r_crystal",
+            "r_ionic": "B_r_ionic",
+        }
+    )
+    df = df.merge(
+        b_radii[
+            ["B", "B_charge", "B_coordination", "B_r_crystal", "B_r_ionic"]
+        ],
+        on=["B", "B_charge", "B_coordination"],
+        how="left",
+    )
+    a_r_ionic_nan_percentage = df["A_r_ionic"].isna().mean() * 100
+    if a_r_ionic_nan_percentage > 20:
+        a_coordination_candidates = [
+            coordination_lookup.get("A", np.nan),
+            10,
+            8,
+            6,
+        ]
+        a_coordination_candidates = [
+            int(coord)
+            for coord in dict.fromkeys(a_coordination_candidates)
+            if not pd.isna(coord)
+        ]
+        fallback_a_r_ionic = pd.Series(np.nan, index=df.index)
+        fallback_a_r_crystal = pd.Series(np.nan, index=df.index)
+        fallback_a_coordination = pd.Series(np.nan, index=df.index)
+        base_df = df.drop(
+            columns=["A_r_crystal", "A_r_ionic", "A_coordination_selected"]
+        )
 
+        for coordination in a_coordination_candidates:
+            candidate_df = base_df.copy()
+            candidate_df["A_coordination_selected"] = coordination
+            candidate_df = candidate_df.merge(
+                a_radii[
+                    [
+                        "A",
+                        "A_charge",
+                        "A_coordination_selected",
+                        "A_r_crystal",
+                        "A_r_ionic",
+                    ]
+                ],
+                on=["A", "A_charge", "A_coordination_selected"],
+                how="left",
+            )
+            fill_mask = fallback_a_r_ionic.isna() & candidate_df["A_r_ionic"].notna()
+            fallback_a_r_crystal.loc[fill_mask] = candidate_df.loc[
+                fill_mask, "A_r_crystal"
+            ]
+            fallback_a_r_ionic.loc[fill_mask] = candidate_df.loc[
+                fill_mask, "A_r_ionic"
+            ]
+            fallback_a_coordination.loc[fill_mask] = coordination
+
+        df = base_df.copy()
+        df["A_coordination_selected"] = fallback_a_coordination
+        df["A_r_crystal"] = fallback_a_r_crystal
+        df["A_r_ionic"] = fallback_a_r_ionic
+        a_r_ionic_nan_percentage = df["A_r_ionic"].isna().mean() * 100
+    return df.dropna().copy()
 
 def crystal_system_to_string(value: Any) -> str | None:
     """Normalize Materials Project string crystal-system values."""
@@ -241,8 +377,8 @@ def crystal_system_to_string(value: Any) -> str | None:
     return value_str.strip().capitalize()
 
 
-def build_modeling_table(df: pd.DataFrame, radii_df: pd.DataFrame) -> pd.DataFrame:
-    """Engineer tolerance,radius features and map crystal systems."""
+def add_model_features(df: pd.DataFrame, radii_df: pd.DataFrame) -> pd.DataFrame:
+    """Engineer the radius and tolerance-factor features used by the model."""
     oxygen = radii_df[
         (radii_df["Element"] == "O")
         & (radii_df["Charge"] == -2)
@@ -259,6 +395,12 @@ def build_modeling_table(df: pd.DataFrame, radii_df: pd.DataFrame) -> pd.DataFra
     df["A_plus_B_ionic_sum"] = df["A_r_ionic"] + df["B_r_ionic"]
     df["octahedral_factor"] = df["B_r_ionic"] / r_o
 
+    return df
+
+
+def build_modeling_table(df: pd.DataFrame, radii_df: pd.DataFrame) -> pd.DataFrame:
+    """Engineer model features and map crystal systems."""
+    df = add_model_features(df, radii_df)
     df["crystal_system_str"] = df["crystal_system"].apply(crystal_system_to_string)
     allowed = {"Cubic", "Hexagonal", "Tetragonal", "Orthorhombic", "Rhombohedral"}
     df = df[df["crystal_system_str"].isin(allowed)].copy()
@@ -274,6 +416,12 @@ def build_modeling_table(df: pd.DataFrame, radii_df: pd.DataFrame) -> pd.DataFra
     return df
 
 
+def build_prediction_table(df: pd.DataFrame, radii_df: pd.DataFrame) -> pd.DataFrame:
+    """Engineer the feature table for unlabeled rows before prediction."""
+    df = add_model_features(df, radii_df)
+    return df.dropna(subset=FEATURES).copy()
+
+
 def adaptive_smote(y_train: np.ndarray) -> SMOTE:
     """Create a SMOTE object with k_neighbors small enough for minority classes."""
     counts = pd.Series(y_train).value_counts()
@@ -286,8 +434,8 @@ def adaptive_smote(y_train: np.ndarray) -> SMOTE:
     return SMOTE(random_state=SEED, k_neighbors=min(5, min_count - 1))
 
 
-def train_and_evaluate(df: pd.DataFrame) -> tuple[dict[str, Any], str]:
-    """Train LightGBM with SMOTE and return evaluation metrics and report text."""
+def train_and_evaluate(df: pd.DataFrame) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    """Train LightGBM with SMOTE and return metrics, report text, and model bundle."""
     X = df[FEATURES].copy()
     y = df["crystal_system_mapped"].copy()
 
@@ -297,7 +445,7 @@ def train_and_evaluate(df: pd.DataFrame) -> tuple[dict[str, Any], str]:
     X_train, X_test, y_train, y_test = train_test_split(
         X,
         y_encoded,
-        test_size=0.20,
+        test_size=0.01,
         random_state=SEED,
         stratify=y_encoded,
     )
@@ -354,13 +502,19 @@ def train_and_evaluate(df: pd.DataFrame) -> tuple[dict[str, Any], str]:
         model.feature_importances_, index=FEATURES
     ).sort_values(ascending=False)
 
-    classification_report_text = classification_report(
+    full_classification_report = classification_report(
         y_test,
         y_pred,
         target_names=label_encoder.classes_,
-        output_dict=False,
+        output_dict=True,
         zero_division=0,
-        digits=2,
+    )
+    class_names = list(label_encoder.classes_)
+    class_only_report = {
+        class_name: full_classification_report[class_name] for class_name in class_names
+    }
+    classification_report_text = pd.DataFrame(class_only_report).T.to_string(
+        float_format=lambda value: f"{value:.2f}"
     )
 
     result = {
@@ -369,32 +523,95 @@ def train_and_evaluate(df: pd.DataFrame) -> tuple[dict[str, Any], str]:
             for feature, importance in feature_importances.head(3).items()
         ],
         "tuned_model": {
-            "classification_report": classification_report(
-                y_test,
-                y_pred,
-                target_names=label_encoder.classes_,
-                output_dict=True,
-                zero_division=0,
-            ),
+            "classification_report": class_only_report,
         },
     }
-    return result, classification_report_text
+    model_bundle = {
+        "model": model,
+        "label_encoder": label_encoder,
+        "features": FEATURES,
+        "target_classes": list(label_encoder.classes_),
+        "best_params": search.best_params_,
+        "random_seed": SEED,
+    }
+    return result, classification_report_text, model_bundle
+
+
+def predict_features_csv(
+    model_bundle: dict[str, Any],
+    radii_df: pd.DataFrame,
+    coordination_df: pd.DataFrame,
+) -> None:
+    """Predict crystal-system classes for DATA_DIR/features.csv."""
+    if not FEATURES_CSV_PATH.exists():
+        raise FileNotFoundError(f"Missing required prediction input: {FEATURES_CSV_PATH}")
+
+    features_df = pd.read_csv(FEATURES_CSV_PATH)
+    prediction_output = features_df.copy()
+    prediction_output["predicted_class"] = pd.NA
+
+    prediction_input = features_df.copy()
+    prediction_input["_input_row_id"] = np.arange(len(prediction_input))
+    model_features = list(model_bundle["features"])
+
+    if all(feature in prediction_input.columns for feature in model_features):
+        prediction_table = prediction_input.dropna(subset=model_features).copy()
+    else:
+        charged_df = add_oxidation_states(prediction_input)
+        merged_df = merge_materials_coordination_radii(
+            charged_df, coordination_df, radii_df
+        )
+        prediction_table = build_prediction_table(merged_df, radii_df)
+
+    missing_features = [
+        feature for feature in model_features if feature not in prediction_table.columns
+    ]
+    if missing_features:
+        raise RuntimeError(
+            "Prediction input is missing model features: "
+            + ", ".join(missing_features)
+        )
+
+    if not prediction_table.empty:
+        encoded_predictions = model_bundle["model"].predict(
+            prediction_table[model_features]
+        )
+        predicted_classes = model_bundle["label_encoder"].inverse_transform(
+            encoded_predictions
+        )
+        output_rows = prediction_table["_input_row_id"].astype(int).to_numpy()
+        prediction_output.loc[output_rows, "predicted_class"] = predicted_classes
+
+    has_prediction = prediction_output["predicted_class"].notna()
+    has_prediction &= (
+        prediction_output.loc[has_prediction, "predicted_class"]
+        .astype(str)
+        .str.strip()
+        .ne("")
+    )
+    prediction_output = prediction_output.loc[has_prediction].copy()
+
+    PREDICTION_OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    prediction_output.to_csv(PREDICTION_OUTPUT_PATH, index=False)
 
 
 def main() -> None:
+   
     materials_df = load_abo3_materials()
     radii_df = load_shannon_radii()
+    coordination_df = extract_pdf_insights(TOLERANCE_PDF_PATH)
 
     charged_df = add_oxidation_states(materials_df)
-    merged_df = merge_radii(charged_df, radii_df)
+    merged_df = merge_materials_coordination_radii(charged_df, coordination_df, radii_df)
     modeling_df = build_modeling_table(merged_df, radii_df)
 
     if modeling_df.empty:
         raise RuntimeError("No rows remained after filtering and Shannon-radii merge.")
 
-    result, classification_report_text = train_and_evaluate(modeling_df)
+    result, classification_report_text, model_bundle = train_and_evaluate(modeling_df)
     OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUTPUT_PATH.write_text(json.dumps(result, indent=2))
+    predict_features_csv(model_bundle, radii_df, coordination_df)
 
     print("Top 3 most important features:")
     for entry in result["top_feature_importances"]:

@@ -1,0 +1,35 @@
+schema_version = "1.1"
+artifacts = [
+    "/workspace/environment/output/result.json",
+    "/workspace/environment/output/prediction.csv",
+]
+
+[task]
+name = "aligned/abo3-classifier"
+description = "Train a LightGBM multiclass classifier for ABO3 crystal-system labels from Materials Project summary data and Shannon ionic radii, using SMOTE on the training split."
+
+[metadata]
+author_name = "Skye Ngo"
+author_email = "skye.quynhngo@gmail.com"
+author_organization = "N/A"
+category = "materials-science"
+tags = ["python", "materials-informatics", "abo3", "lightgbm", "imblearn", "smote", "crystal-structures"]
+expert_time_estimate_hours = 8
+difficulty_explanation = "The task combines materials-informatics preprocessing with imbalanced multiclass model training. The hard parts are parsing oxidation-state candidates from Materials Project species strings, joining them to Shannon ionic radii with coordination-number preferences, avoiding train/test leakage when oversampling, and producing a reproducible tuned model report. The CSV is a cached Materials Project-derived ABO3 dataset and the radii table is drawn from Shannon radii data, so the inputs are realistic for a computational materials scientist screening perovskite-like oxides."
+solution_explanation = "The reference solution loads the cached Materials Project CSV and Shannon radii JSON, extracts PDF coordination numbers plus A-site and B-site oxidation states, selects Shannon radii by charge and coordination with A-site fallback coverage, engineers tolerance-factor and radius-ratio features, groups low-symmetry crystal systems into a Distorted class, then trains and tunes a LightGBM classifier. SMOTE is applied only to the training split, the final JSON reports the tuned model's classification report plus the three largest feature importances, and the fitted model is used in memory to write class predictions for the provided features.csv."
+verification_explanation = "The verifier loads `prediction.csv` from `OUTPUT_DIR`, drops rows with missing predictions, joins the remaining rows to the hidden target CSV by material_id, requires non-empty predictions for at least 75% of supported target rows, groups Tetragonal, Orthorhombic, and Rhombohedral targets into Distorted, and checks per-class precision, recall, and F1 values for Cubic, Distorted, and Hexagonal. The metric thresholds were calibrated from the class balance and input-data quality of the bundled Materials Project-style data, with Cubic held to the strictest recall/F1 bar because it has the strongest class support, Distorted held to high recall and F1 because it combines several lower-symmetry systems, and Hexagonal given a lower but still meaningful bound because it has fewer examples. The bounds and 75% coverage floor were also sanity-checked against results expected from similar ABO3/perovskite classification studies and from the reference LightGBM/SMOTE workflow, so they allow normal model-selection variation while rejecting sparse, untuned, leakage-prone, or majority-class solutions."
+
+[verifier]
+timeout_sec = 120.0
+user = "root"
+
+[agent]
+timeout_sec = 1800.0
+user = "root"
+
+[environment]
+build_timeout_sec = 1800.0
+cpus = 1
+memory_mb = 4096
+storage_mb = 10240
+allow_internet = true
